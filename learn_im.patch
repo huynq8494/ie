@@ -1,0 +1,753 @@
+diff --git a/influence_predictions.py b/influence_predictions.py
+index 0b2d637..e2be9e2 100644
+--- a/influence_predictions.py
++++ b/influence_predictions.py
+@@ -1,16 +1,20 @@
+ import random
+ import os
+ from tqdm import tqdm
+-import numpy as np 
++import numpy as np
+ import glob
+ import pandas as pd
+ import torch
+-import scipy.sparse as sp 
++import scipy.sparse as sp
+ import torch.nn as nn
+ import os
++try:
++    from torch_geometric.nn import GCNConv
++except Exception:
++    GCNConv = None
+ 
+ random.seed(1)
+-torch.manual_seed(1) 
++torch.manual_seed(1)
+ 
+ 
+ class GNN_skip_small(nn.Module):
+@@ -19,20 +23,20 @@ class GNN_skip_small(nn.Module):
+         self.fc1 = nn.Linear(2*n_feat, n_hidden_1)
+         self.fc2 = nn.Linear(2*n_hidden_1, n_hidden_2)
+         self.fc4 = nn.Linear(n_feat+n_hidden_1+n_hidden_2, 1)#+n_hidden_3
+-        
+-        
++
++
+         self.dropout = nn.Dropout(dropout)
+         self.relu = nn.ReLU()
+         self.bn1 = nn.BatchNorm1d(n_hidden_1)
+         self.bn2 = nn.BatchNorm1d(n_hidden_2)
+ 
+-        
++
+     def forward(self, adj,x_in,idx):
+         lst = list()
+ 
+         # 1st message passing layer
+         lst.append(x_in)
+-        
++
+         x = self.relu(self.fc1( torch.cat( (x_in, torch.mm(adj, x_in)),1 ) ) )
+         x = self.bn1(x)
+         x = self.dropout(x)
+@@ -46,11 +50,11 @@ class GNN_skip_small(nn.Module):
+ 
+         # output layer
+         x = torch.cat(lst, dim=1)
+-        
++
+         idx = idx.unsqueeze(1).repeat(1, x.size(1))
+         out = torch.zeros(torch.max(idx)+1 , x.size(1)).to(x_in.device)
+         x = out.scatter_add_(0, idx, x)
+-        
++
+         #print(out.size())
+         x = self.relu(self.fc4(x))
+ 
+@@ -60,8 +64,31 @@ def gnn_eval(model,A,tmp,feat_d,device):
+     idx = torch.LongTensor(np.array([0]*A.shape[0])).to(device)
+     feature = np.zeros([A.shape[0],feat_d])
+     feature[tmp,:] = 1
+-    
+-    output = model( A,torch.FloatTensor(feature).to(device),idx).squeeze()
++
++    features = torch.FloatTensor(feature).to(device)
++
++    # If model is GCN-based (has conv1), convert sparse/dense adj to edge_index
++    if hasattr(model, 'conv1'):
++        # A may be a torch sparse tensor or scipy sparse; handle both
++        if getattr(A, 'is_sparse', False):
++            A_coal = A.coalesce()
++            edge_index = A_coal.indices().to(device)
++            edge_weight = A_coal.values().to(device)
++        else:
++            coo = A.tocoo()
++            edge_index = torch.LongTensor(np.vstack((coo.row, coo.col))).to(device)
++            edge_weight = torch.FloatTensor(coo.data).to(device)
++
++        output = model(features, edge_index, idx, edge_weight)
++        return output.squeeze().cpu().detach().numpy().item()
++
++    # legacy model: ensure adjacency is dense tensor if sparse
++    if getattr(A, 'is_sparse', False):
++        adj_dense = A.to_dense()
++    else:
++        adj_dense = A
++
++    output = model(adj_dense, features, idx).squeeze()
+     return output.cpu().detach().numpy().item()
+ 
+ 
+@@ -78,27 +105,60 @@ def sparse_mx_to_torch_sparse_tensor(sparse_mx):
+ 
+ 
+ def main():
+-    
++
+     device = torch.device("cuda" if torch.cuda.is_available() else torch.device("cpu"))
+-    
+-    
++
++
+     feat_d = 50
+     dropout = 0.4
+-    hidden=64
+-    model = GNN_skip_small(feat_d,hidden,int(hidden/2),int(hidden/4),dropout).to(device)
+-    checkpoint = torch.load('models/model_g.pth.tar')
++    hidden = 64
++
++    # load checkpoint and inspect keys to choose which model to instantiate
++    # checkpoint = torch.load('models/model_best_ipgnn_lt.pth.tar', weights_only=False)
++    checkpoint = torch.load('models/model_best_lt.pth.tar', weights_only=False)
++    state_keys = list(checkpoint['state_dict'].keys())
++
++    # choose model based on checkpoint keys
++    if any(k.startswith('conv') or k.startswith('conv1') for k in state_keys):
++        # use GCN-based IPGNN
++        if GCNConv is None:
++            raise ImportError('Checkpoint requires torch-geometric but it is not installed')
++        model = None
++        class IPGNN_local(nn.Module):
++            def __init__(self, in_channels, hidden_channels, out_channels=1):
++                super(IPGNN_local, self).__init__()
++                self.conv1 = GCNConv(in_channels, hidden_channels)
++                self.conv2 = GCNConv(hidden_channels, out_channels)
++            def forward(self, x, edge_index, idx=None, edge_weight=None):
++                x = self.conv1(x, edge_index, edge_weight)
++                x = torch.relu(x)
++                x = self.conv2(x, edge_index, edge_weight)
++                x = torch.sigmoid(x)
++                if idx is not None:
++                    idx_exp = idx.unsqueeze(1).repeat(1, x.size(1))
++                    out = torch.zeros(torch.max(idx_exp) + 1, x.size(1)).to(x.device)
++                    out = out.scatter_add_(0, idx_exp, x)
++                    return out
++                return x
++
++        model = IPGNN_local(in_channels=feat_d, hidden_channels=hidden, out_channels=1).to(device)
++    else:
++        # legacy dense/sparse GNN model
++        model = GNN_skip_small(feat_d, hidden, int(hidden/2), int(hidden/4), dropout).to(device)
++
+     model.load_state_dict(checkpoint['state_dict'])
+     model.eval()
+-    
+-    
+-    x = pd.read_csv("data/eval_estimations.csv")
+-    
+-    
++
++
++    # x = pd.read_csv("data/eval_estimations.csv")
++    x = pd.read_csv("data/eval_estimations_lt.csv")
++
++
+     for g in x.graph.unique():
+-        
++
+         row = x[(x.graph==g)]
+-        
+-        if "l" in g:
++
++        if "g" in g:
+             path = "data/sim_graphs/"+g+".txt"
+         else:
+             if g=="CR":
+@@ -107,27 +167,28 @@ def main():
+                 path = "data/real/gr_ic.inf"
+             elif g=="HT":
+                 path = "data/real/ht_ic.inf"
+-         
+-            
++
++
+         G = pd.read_csv(path,header=None,sep=" ")
+         nodes = set(G[0].unique()).union(set(G[1].unique()))
+-        # make the sparse transpose adjacency matrix 
++        # make the sparse transpose adjacency matrix
+         adj = sp.coo_matrix((G[2], (G[1], G[0])), shape=(len(nodes), len(nodes)))
+         adj = sparse_mx_to_torch_sparse_tensor(adj).to(device)
+-        
++
+         for i,ro in tqdm(row.iterrows()):
+             seeds = [int(no) for no in ro["node"].split(",")]
+             if len(seeds)>10:
+                 continue
+             x.loc[i,"preds"] = gnn_eval(model,adj,seeds,feat_d,device)
+-       
+-    
+-    x.to_csv("data/predictions.csv",index=False)    
+-    
++            print("\n", x.loc[i,"preds"], x.loc[i,"infl"], x.loc[i,"infl"] - x.loc[i,"preds"] )
++
++
++    x.to_csv("data/predictions.csv",index=False)
++
+     x["diff"] = abs(x["preds"] -x["infl"])
+-    
+-    print(x.loc[:,["graph","infl","diff"]].groupby(["graph"]).mean())
+ 
++    print(x.loc[:,["graph","infl","diff"]].groupby(["graph"]).mean())
++    # print(x.loc[:,["graph","infl","preds","diff"]].groupby(["graph"]).mean())
+ 
+ if __name__ == "__main__":
+     main()
+diff --git a/preprocessing/generate.py b/preprocessing/generate.py
+index ac55305..76b5e45 100644
+--- a/preprocessing/generate.py
++++ b/preprocessing/generate.py
+@@ -13,10 +13,10 @@ from graph_generator import graph_generator
+ 
+ generator = graph_generator()
+ generator.gen_new_graphs(300,500,30)
+-generator.save_graphs("/data/sim_graphs")
++generator.save_graphs("data/sim_graphs")
+ 
+ 
+-os.chdir("/data/sim_graphs")
++os.chdir("data/sim_graphs")
+ 
+ 
+ # make them undirected
+@@ -27,12 +27,12 @@ for g in tqdm(glob.glob("*")):#
+     # make undirected directed
+     tmp = G.copy()
+     G = pd.DataFrame(np.concatenate([G.values, tmp[["node2","node1"]].values]),columns=G.columns)
+-    
++
+     G.columns = ["source","target"]
+-    
++
+     outdegree = G.groupby("target").agg('count').reset_index()
+     outdegree.columns = ["target","weight"]
+-    
++
+     outdegree["weight"] = 1/outdegree["weight"]
+     outdegree["weight"] = outdegree["weight"].apply(lambda x:float('%s' % float('%.6f' % x)))
+     G = G.merge(outdegree, on="target")
+diff --git a/preprocessing/influence_estimation.py b/preprocessing/influence_estimation.py
+index cae9775..14f3f6e 100644
+--- a/preprocessing/influence_estimation.py
++++ b/preprocessing/influence_estimation.py
+@@ -1,7 +1,7 @@
+ import os
+ import igraph as ig
+ from tqdm import tqdm
+-import numpy as np 
++import numpy as np
+ import time
+ import glob
+ import pandas as pd
+@@ -16,9 +16,9 @@ import random
+ random.seed(1)
+ 
+ 
+-t = time.time() 
++t = time.time()
+ 
+-labels = open("../influence_labels.csv","a")
++labels = open("influence_labels.csv","a")
+ 
+ 
+ seed_size= 10
+@@ -28,9 +28,9 @@ for g in tqdm(glob.glob("*")):
+     G = pd.read_csv(g,header=None,sep=" ")
+     G.columns = ["source","target","weight"]
+     nodes = set(G["target"].unique()).union(set(G["source"].unique()))
+-    
+-    
+-    Q = [] 
++
++
++    Q = []
+     S = []
+ 
+     nid = 0
+@@ -52,13 +52,13 @@ for g in tqdm(glob.glob("*")):
+     labels.flush()
+     Q = Q[1:]
+     while len(S) < seed_size :
+-        
++
+         u = Q[0]
+         # check if the node is already sorted
+         if (u[iteration] != len(S)):
+             #----- Update this node
+-            #------- Keep only the number of nodes influenceed to rank the candidate seed        
+-            u[mg] = IC(G,S+[u[nid]],100)-infl_spread  
++            #------- Keep only the number of nodes influenceed to rank the candidate seed
++            u[mg] = IC(G,S+[u[nid]],100)-infl_spread
+             u[iteration] = len(S)
+             Q = sorted(Q, key=lambda x:x[1],reverse=True)
+ 
+@@ -66,12 +66,12 @@ for g in tqdm(glob.glob("*")):
+             print(len(S))
+             #----- Store the new seed
+             infl_spread = u[mg]+infl_spread#simulate_spreading(subg,S+[u[nid]],sim)
+-            
++
+             S.append(u[nid])
+             labels.write(g.replace(".txt","")+',"'+','.join([str(tm) for tm in S])+'",'+str(infl_spread)+"\n")
+ 
+             #----- Delete uid from Q
+             Q = Q[1:]#[l for l in Q if l[0] != u[nid]]##
+-            
++
+ labels.close()
+ 
+diff --git a/preprocessing/negative_samples.py b/preprocessing/negative_samples.py
+index 6a32dd9..84f3c3b 100644
+--- a/preprocessing/negative_samples.py
++++ b/preprocessing/negative_samples.py
+@@ -1,7 +1,7 @@
+ import os
+ import igraph as ig
+ from tqdm import tqdm
+-import numpy as np 
++import numpy as np
+ import time
+ import glob
+ import pandas as pd
+@@ -9,6 +9,7 @@ import random
+ import networkx as nx
+ 
+ from diffuse import IC
++from my_diffusion import estimage_lt
+ 
+ 
+ 
+@@ -26,24 +27,25 @@ neg_samples = 30
+ 
+ 
+ 
+-labels = open("data/influence_train_set.csv","a")
++# labels = open("data/influence_train_set.csv","a")
++labels = open("data/influence_train_set_lt.csv","a")
+ 
+ for g in gs:
+-    
++
+     #if "l" not in g or g=="lg4":
+     #    continue
+     print(g)
+-    #if g in done: 
++    #if g in done:
+     #    continue
+     tmp = x[x.graph==g]
+-    
+-    G = pd.read_csv("sim_graphs/"+g,header=None,sep=" ")
++
++    G = pd.read_csv(g,header=None,sep=" ")
+     G.columns = ["source","target","weight"]
+     nodes = set(G["target"].unique()).union(set(G["source"].unique()))
+-   
++
+     #--- Find the best seed set
+     for i,row in tmp.iterrows():
+-        
++
+         seeds = row["node"].split(",")
+         #--- Draw randomly other seed sets of the same length
+         for k in range(neg_samples):
+@@ -55,13 +57,14 @@ for g in gs:
+                 neg_seeds =set(random.sample(nodes,row["len"]))
+                 if counter>10:
+                     print("stuck")
+-                    
+-            sigma = IC(G,list(neg_seeds))
++
++            # sigma = IC(G,list(neg_seeds))
++            sigma = estimage_lt(G,list(neg_seeds),mc=1000,max_steps=100)
+             #---- store everything
+             labels.write(row["graph"]+',"'+",".join([str(ng) for ng in neg_seeds])+'",'+str(sigma)+"\n")
+-          # do it only for the first node 
++          # do it only for the first node
+         labels.write(row["graph"]+',"'+row["node"]+'",'+str(row["infl"])+"\n")
+-           
++
+ labels.close()
+ #log.write("labeling time "+str(time.time()-t))
+ #log.close()
+diff --git a/requirements.txt b/requirements.txt
+index 5f8ab81..7d13807 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,4 +1,4 @@
+-torch==1.5.1
++torch
+ networkx==1.11
+ scikit_learn==1.0.2
+ numpy==1.23.5
+@@ -6,4 +6,4 @@ pandas==1.3.5
+ scipy==1.12.0
+ matplotlib==3.7.2
+ torch_geometric==2.5.2
+-torch_sparse==0.6.17
++torch_sparse
+diff --git a/train_glie.py b/train_glie.py
+index 55bbac2..97eae25 100644
+--- a/train_glie.py
++++ b/train_glie.py
+@@ -1,14 +1,14 @@
+ import os
+ import igraph as ig
+ from tqdm import tqdm
+-import numpy as np 
++import numpy as np
+ import time
+ import glob
+ import pandas as pd
+ import torch
+ import torch.nn.functional as F
+ import torch.optim as optim
+-import scipy.sparse as sp 
++import scipy.sparse as sp
+ import torch
+ import torch.nn as nn
+ import torch.nn.functional as F
+@@ -16,8 +16,6 @@ import networkx as nx
+ import random
+ 
+ 
+-
+-
+ class GNN_skip_small(nn.Module):
+     def __init__(self, n_feat, n_hidden_1, n_hidden_2, n_hidden_3, dropout):
+         super(GNN_skip_small, self).__init__()
+@@ -25,45 +23,56 @@ class GNN_skip_small(nn.Module):
+         self.fc2 = nn.Linear(2*n_hidden_1, n_hidden_2)
+         #self.fc3 = nn.Linear(2*n_hidden_2, n_hidden_3)
+         self.fc4 = nn.Linear(n_feat+n_hidden_1+n_hidden_2, 1)#+n_hidden_3
+-        
++
+         #self.device=device
+-        
++
+         self.dropout = nn.Dropout(dropout)
+         self.relu = nn.ReLU()
+         self.bn1 = nn.BatchNorm1d(n_hidden_1)
+         self.bn2 = nn.BatchNorm1d(n_hidden_2)
+         #self.bn3 = nn.BatchNorm1d(n_hidden_3)
+ 
+-        
++
+     def forward(self, adj,x_in,idx):
+         lst = list()
+ 
+         # 1st message passing layer
+         lst.append(x_in)
+-        
+-        x = self.relu(self.fc1( torch.cat( (x_in, torch.mm(adj, x_in)),1 ) ) )
++
++        # adjacency can be a torch sparse tensor; use sparse mm when appropriate
++        if getattr(adj, 'is_sparse', False):
++            neigh = torch.sparse.mm(adj, x_in)
++        else:
++            neigh = torch.mm(adj, x_in)
++
++        x = self.relu(self.fc1( torch.cat( (x_in, neigh), 1 ) ) )
+         x = self.bn1(x)
+         x = self.dropout(x)
+         lst.append(x)
+ 
+         # 2nd message passing layer
+-        x = self.relu(self.fc2( torch.cat( (x, torch.mm(adj, x)),1) ))
++        if getattr(adj, 'is_sparse', False):
++            neigh2 = torch.sparse.mm(adj, x)
++        else:
++            neigh2 = torch.mm(adj, x)
++
++        x = self.relu(self.fc2( torch.cat( (x, neigh2), 1) ))
+         x = self.bn2(x)
+         x = self.dropout(x)
+         lst.append(x)
+ 
+         # output layer
+         x_n = torch.cat(lst, dim=1)
+-        
++
+         idx = idx.unsqueeze(1).repeat(1, x_n.size(1))
+         out = torch.zeros(torch.max(idx)+1 , x_n.size(1)).to(x_in.device)
+         x = out.scatter_add_(0, idx, x_n)
+-        
++
+         #print(out.size())
+         x = self.relu(self.fc4(x))
+ 
+         return x
+-    
++
+ 
+ 
+ 
+@@ -73,10 +82,10 @@ def gnn_eval(model,A,tmp,feat_d,device):
+     feature[tmp,:]=1
+     output = model(A, torch.FloatTensor(feature).to(device),idx)
+     o = output.squeeze().cpu().detach().numpy()
+-    
++
+     return o
+ 
+-    
++
+ def sparse_mx_to_torch_sparse_tensor(sparse_mx):
+     """
+     Convert a scipy sparse matrix to a torch sparse tensor
+@@ -91,59 +100,68 @@ def sparse_mx_to_torch_sparse_tensor(sparse_mx):
+ 
+ 
+ random.seed(1)
+-torch.manual_seed(1) 
+-   
+-def main():  
++torch.manual_seed(1)
++
++def main():
+ 
+     os.chdir("data")
+-    v = "1"
++    # v = "_lt"
++    v = "_ris_lt"
+ 
+     #----- Params
+     learn = 0.01
+-    early_stop = 20    
++    early_stop = 20
+ 
+     dropout = 0.4
++    # dropout = 0.5
+ 
+     hidden = 64
++    # hidden = 32
+     batch_size  = 64
+-    
++    # batch_size  = 32
++
+     epochs = 100
+     feat_d = 50
+ 
+     device = torch.device("cuda" if torch.cuda.is_available() else torch.device("cpu"))
+ 
+ 
+-    labels = pd.read_csv("influence_train_set.csv")
+-    
+-    gs = labels.graph.unique()
+-    
++    # labels = pd.read_csv("influence_train_set.csv", sep=",", names=["graph", "node", "infl"])
++    # labels = pd.read_csv("influence_train_set_lt.csv", sep=",", names=["graph", "node", "infl"])
++    labels = pd.read_csv("influence_train_set_ris_lt.csv", sep=",", names=["graph", "node", "infl"])
++
++    gs = labels['graph'].unique()
++
+     #----- read the graphs
+     graph_dic = {}
+-    gs = labels.graph.unique()
++    gs = labels['graph'].unique()
+     for g in gs:
+-        G = pd.read_csv("train/"+g+".txt",header=None,sep=" ")
++        # read graph as sparse to avoid creating huge dense arrays
++        # G = pd.read_csv("sim_graphs/"+g+".txt", header=None, sep=" ")
++        G = pd.read_csv("new/"+g+".txt", header=None, sep="\t", skiprows=1)
+         nodes = set(G[0].unique()).union(set(G[1].unique()))
+-        graph_dic[g] = sp.coo_matrix((G[2], (G[1], G[0])), shape=(len(nodes), len(nodes))).toarray()
++        # keep sparse representation (CSR) to save memory
++        graph_dic[g] = sp.coo_matrix((G[2], (G[1], G[0])), shape=(len(nodes), len(nodes))).tocsr()
+         #G = nx.read_weighted_edgelist("sim_graphs/"+g+".txt", create_using=nx.DiGraph,nodetype= int)#
+-        #graph_dic[g] = nx.adjacency_matrix(G).toarray().T 
++        #graph_dic[g] = nx.adjacency_matrix(G).toarray().T
+     random.shuffle(gs)
+-    sam = round(len(gs)/5)      
++    sam = round(len(gs)/5)
+ 
+     # test
+     msk = [i for i in range(0,sam)]
+     test_graphs = [gs[i] for i in msk]
+ 
+-    train_graphs = [gs[i] for i in range(len(gs)) if i not in msk ] 
++    train_graphs = [gs[i] for i in range(len(gs)) if i not in msk ]
+     #print(train_graphs)
+-    val_graphs = [train_graphs[i] for i in msk] 
+-    train_graphs = [train_graphs[i] for i in range(len(train_graphs)) if i not in msk] 
++    val_graphs = [train_graphs[i] for i in msk]
++    train_graphs = [train_graphs[i] for i in range(len(train_graphs)) if i not in msk]
++
++    traind = labels[labels['graph'].isin(train_graphs)]
++    testd = labels[labels['graph'].isin(test_graphs)]
++    vald = labels[labels['graph'].isin(val_graphs)]
+ 
+-    traind = labels[labels.graph.isin(train_graphs)]
+-    testd = labels[labels.graph.isin(test_graphs)]
+-    vald = labels[labels.graph.isin(val_graphs)]  
++    model = GNN_skip_small(feat_d,hidden,int(hidden/2),int(hidden/4),dropout).to(device)
+ 
+-    model = GNN_skip_small(feat_d,hidden,int(hidden/2),int(hidden/4),dropout).to(device)   
+-    
+     best_val_acc= 1e8
+     val_among_epochs = []
+     train_among_epochs = []
+@@ -154,8 +172,32 @@ def main():
+     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, patience=10)
+     bigstart = time.time()
+     print("Training....")
++    checkpoint_path = '../models/checkpoint'+str(v)+'.pth.tar'
++    start_epoch = 0
++    if os.path.exists(checkpoint_path):
++        print(f"Found checkpoint {checkpoint_path}, attempting to resume...")
++        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
++        state = checkpoint.get('state_dict', None)
++        if state is not None:
++            try:
++                model.load_state_dict(state)
++                print("Model weights loaded from checkpoint.")
++            except Exception as e:
++                print("Warning: failed to strictly load model state_dict from checkpoint:", e)
++        if 'optimizer' in checkpoint:
++            try:
++                optimizer.load_state_dict(checkpoint['optimizer'])
++                print("Optimizer state loaded from checkpoint.")
++            except Exception as e:
++                print("Warning: failed to load optimizer state:", e)
++
++        # resume epoch if saved
++        if 'epoch' in checkpoint:
++            start_epoch = int(checkpoint['epoch']) + 1
++            print(f"Resuming from epoch {start_epoch}")
++        best_val_acc = checkpoint.get('best_val_acc', best_val_acc)
+     #------------------- Train
+-    for epoch in range(epochs):    
++    for epoch in range(epochs):
+         start = time.time()
+ 
+         model.train()
+@@ -163,7 +205,7 @@ def main():
+         val_loss = []
+ 
+         #------------- train for one epoch
+-        for i in range(0,len(traind),batch_size):
++        for i in range(start_epoch, epochs):
+ 
+             adj_batch = list()
+             feature_batch = list()
+@@ -179,17 +221,19 @@ def main():
+                 features = torch.zeros(adj_mat.shape[0],feat_d)
+ 
+                 for st in row["node"].split(","):
+-                    features[int(st),:] = 1 
++                    features[int(st),:] = 1
+ 
+                 adj_batch.append(adj_mat)
+                 y_batch.append(row["infl"])
+                 idx_batch.extend([u-i]*adj_mat.shape[0])
+                 feature_batch.append(features)
+ 
+-            adj_batch = sp.block_diag(adj_batch)#.toarray()).to(device)        
++            # create a sparse block-diagonal adjacency for the batch and convert to a
++            # torch sparse tensor (keeps memory low)
++            adj_batch = sp.block_diag(adj_batch)
+             adj_batch = sparse_mx_to_torch_sparse_tensor(adj_batch).to(device)
+ 
+-            feature_batch = torch.cat(feature_batch, dim=0).to(device) 
++            feature_batch = torch.cat(feature_batch, dim=0).to(device)
+             y_batch = torch.FloatTensor(y_batch).to(device)
+ 
+             #for batch in range(min(batch_size,N_train - i)):
+@@ -226,16 +270,18 @@ def main():
+                 features = torch.zeros(adj_mat.shape[0],feat_d)
+ 
+                 for st in row["node"].split(","):
+-                    features[int(st),:] = 1 
++                    features[int(st),:] = 1
+ 
+                 adj_batch.append(adj_mat)
+                 y_batch.append(row["infl"])
+                 idx_batch.extend([u-i]*adj_mat.shape[0])
+                 feature_batch.append(features)
+ 
+-            adj_batch = torch.FloatTensor(sp.block_diag(adj_batch).toarray()).to(device)        
++            # validation: use sparse block_diag and convert to torch sparse tensor
++            adj_batch = sp.block_diag(adj_batch)
++            adj_batch = sparse_mx_to_torch_sparse_tensor(adj_batch).to(device)
+ 
+-            feature_batch = torch.cat(feature_batch, dim=0).to(device) 
++            feature_batch = torch.cat(feature_batch, dim=0).to(device)
+             y_batch = torch.tensor(y_batch).to(device)
+ 
+             #for batch in range(min(batch_size,N_train - i)):
+@@ -244,7 +290,7 @@ def main():
+ 
+             vloss = F.mse_loss(output, y_batch)
+ 
+-            vloss = int(np.mean(vloss.detach().cpu().numpy())) 
++            vloss = int(np.mean(vloss.detach().cpu().numpy()))
+             val_loss.append(vloss)
+ 
+         # Print results
+@@ -260,19 +306,21 @@ def main():
+         if np.mean(val_loss) < best_val_acc:
+             best_val_acc =  np.mean(val_loss)
+             torch.save({
++                'epoch': epoch,
++                'best_val_acc': best_val_acc,
+                 'state_dict': model.state_dict(),
+                 'optimizer' : optimizer.state_dict(),
+             }, '../models/model_best'+str(v)+'.pth.tar')
+-        if( epoch>early_stop):
+-            if(len(set([round(val_e) for val_e in val_among_epochs[-10:]])) == 1):#
+-                print("break")
+-                break
++        # if( epoch>early_stop):
++        #     if(len(set([round(val_e) for val_e in val_among_epochs[-10:]])) == 1):#
++        #         print("break")
++        #         break
+ 
+         scheduler.step(np.mean(val_loss))
+-    
+-    print("Training finished")    
++
++    print("Training finished")
+     print(time.time()-bigstart)
+-    print("Now testing")    
++    print("Now testing")
+     #---------------- Testing
+     checkpoint = torch.load('../models/model_best'+str(v)+'.pth.tar')
+     model.load_state_dict(checkpoint['state_dict'])
+@@ -288,14 +336,15 @@ def main():
+ 
+     for i in range(0,len(testd)):
+         row  = testd.iloc[i]
+-        adj_mat =graph_dic[row["graph"]]
++        adj_mat = graph_dic[row["graph"]]
+         features = torch.zeros(adj_mat.shape[0],feat_d)
+         for st in row["node"].split(","):
+-            features[int(st),:] = 1 
++            features[int(st),:] = 1
+ 
+         y = row["infl"]
+         idx_ =  torch.LongTensor(np.array([0]*adj_mat.shape[0])).to(device)
+-        adj_mat = torch.FloatTensor(adj_mat).to(device)
++        # convert sparse test adjacency to torch sparse tensor
++        adj_mat = sparse_mx_to_torch_sparse_tensor(adj_mat).to(device)
+         features = torch.FloatTensor(features).to(device)
+ 
+         output = model(adj_mat, features,idx_).squeeze()
