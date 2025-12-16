@@ -128,37 +128,25 @@ def main():
 
     # labels = pd.read_csv("influence_train_set.csv", sep=",", names=["graph", "node", "infl"])
     # labels = pd.read_csv("influence_train_set_lt.csv", sep=",", names=["graph", "node", "infl"])
-    labels = pd.read_csv("influence_train_set_ris_lt.csv", sep=",", names=["graph", "node", "infl"])
+    # labels = pd.read_csv("influence_train_set_ris_lt.csv", sep=",", names=["graph", "node", "infl"])
+    labels = pd.read_csv("influence_train_set_ris_lt_10.csv", sep=",", names=["graph", "node", "infl"])
 
-    gs = labels['graph'].unique()
-
-    #----- read the graphs
-    graph_dic = {}
-    gs = labels['graph'].unique()
-    for g in gs:
-        # read graph as sparse to avoid creating huge dense arrays
-        # G = pd.read_csv("sim_graphs/"+g+".txt", header=None, sep=" ")
-        G = pd.read_csv("new/"+g+".txt", header=None, sep="\t", skiprows=1)
+    def load_graph(g):
+        G = pd.read_csv("new/"+g+".txt",header=None,sep="\t", skiprows=1)
         nodes = set(G[0].unique()).union(set(G[1].unique()))
-        # keep sparse representation (CSR) to save memory
-        graph_dic[g] = sp.coo_matrix((G[2], (G[1], G[0])), shape=(len(nodes), len(nodes))).tocsr()
-        #G = nx.read_weighted_edgelist("sim_graphs/"+g+".txt", create_using=nx.DiGraph,nodetype= int)#
-        #graph_dic[g] = nx.adjacency_matrix(G).toarray().T
-    random.shuffle(gs)
-    sam = round(len(gs)/5)
+        return sp.coo_matrix((G[2], (G[1], G[0])), shape=(len(nodes), len(nodes))).toarray()
 
-    # test
-    msk = [i for i in range(0,sam)]
-    test_graphs = [gs[i] for i in msk]
+    labels = labels.sample(frac=1, random_state=1).reset_index(drop=True)
 
-    train_graphs = [gs[i] for i in range(len(gs)) if i not in msk ]
-    #print(train_graphs)
-    val_graphs = [train_graphs[i] for i in msk]
-    train_graphs = [train_graphs[i] for i in range(len(train_graphs)) if i not in msk]
+    total_size = len(labels)
+    test_size = int(0.2*total_size)
+    val_size = int(0.2*total_size)
 
-    traind = labels[labels['graph'].isin(train_graphs)]
-    testd = labels[labels['graph'].isin(test_graphs)]
-    vald = labels[labels['graph'].isin(val_graphs)]
+    testd = labels.iloc[0:test_size]
+    vald = labels.iloc[test_size:test_size+val_size]
+    traind = labels.iloc[test_size+val_size:]
+
+    print(f"Train size: {len(traind)}, Val size: {len(vald)}, Test size: {len(testd)}")
 
     model = GNN_skip_small(feat_d,hidden,int(hidden/2),int(hidden/4),dropout).to(device)
 
@@ -217,7 +205,7 @@ def main():
                 row  = traind.iloc[u]
 
                 # take graph
-                adj_mat = graph_dic[row["graph"]]
+                adj_mat = load_graph(row["graph"])
                 features = torch.zeros(adj_mat.shape[0],feat_d)
 
                 for st in row["node"].split(","):
@@ -265,7 +253,7 @@ def main():
                 #row  = vald.iloc[i+u]
                 row  = vald.iloc[u]
                 # take graph
-                adj_mat =graph_dic[row["graph"]]# nx.adjacency_matrix(G_train[i + u])
+                adj_mat =load_graph(row["graph"])# nx.adjacency_matrix(G_train[i + u])
 
                 features = torch.zeros(adj_mat.shape[0],feat_d)
 
@@ -336,7 +324,7 @@ def main():
 
     for i in range(0,len(testd)):
         row  = testd.iloc[i]
-        adj_mat = graph_dic[row["graph"]]
+        adj_mat = load_graph(row["graph"])
         features = torch.zeros(adj_mat.shape[0],feat_d)
         for st in row["node"].split(","):
             features[int(st),:] = 1

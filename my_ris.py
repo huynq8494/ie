@@ -2,6 +2,7 @@ import random
 import pandas as pd
 from collections import defaultdict, deque
 from typing import List, Tuple, Dict, Set
+import heapq
 
 Edge = Tuple[int, int, float]
 RRSet = Set[int]
@@ -83,6 +84,70 @@ def estimate_influence(n: int, seed_set: Set[int], rr_sets: List[RRSet]) -> floa
     """
     covered = sum(1 for R in rr_sets if seed_set & R)
     return n * covered / max(1, len(rr_sets))
+
+def select_k_seeds_from_rr_sets(n: int, rr_sets: List[RRSet], k: int) -> Set[int]:
+	"""
+	Select k seed nodes from a list of RR sets using a greedy max-coverage algorithm.
+	Returns a set of selected node ids.
+	"""
+	# build mapping: node -> set of rr indices containing node
+	node_to_rr = defaultdict(set)
+	for i, R in enumerate(rr_sets):
+		for v in R:
+			node_to_rr[v].add(i)
+
+	if k <= 0:
+		return set()
+
+	# uncovered RR set indices
+	uncovered = set(range(len(rr_sets)))
+	selected = set()
+
+	# max-heap of (-count, node) for lazy updates
+	heap = []
+	for node, idxs in node_to_rr.items():
+		count = len(idxs)
+		if count > 0:
+			heapq.heappush(heap, (-count, node))
+
+	for _ in range(k):
+		if not heap:
+			break
+		# lazy pop until we find a node with up-to-date count
+		while heap:
+			neg_count, node = heapq.heappop(heap)
+			if node in selected:
+				continue
+			# actual uncovered coverage
+			actual = len(node_to_rr[node] & uncovered)
+			if actual == 0:
+				# this node doesn't cover any uncovered RR sets anymore
+				continue
+			# if stale, push updated and continue popping
+			if -neg_count != actual:
+				heapq.heappush(heap, (-actual, node))
+				continue
+			# select this node
+			selected.add(node)
+			covered_idxs = node_to_rr[node] & uncovered
+			uncovered.difference_update(covered_idxs)
+			break
+		else:
+			# heap exhausted
+			break
+
+	return selected
+
+
+def find_k_seeds(n: int, edges: List[Edge], k: int, num_rr_sets: int = 10000, model: str = "IC", seed: int = None) -> Tuple[Set[int], float, List[RRSet]]:
+	"""
+	Generate RR sets and find k seeds via greedy selection.
+	Returns (seed_set, estimated_influence, rr_sets) where rr_sets are returned for debugging/inspection.
+	"""
+	rr_sets = generate_rr_sets(n, edges, num_rr_sets, model=model, seed=seed)
+	seeds = select_k_seeds_from_rr_sets(n, rr_sets, k)
+	est = estimate_influence(n, seeds, rr_sets)
+	return seeds, est, rr_sets
 
 if __name__ == "__main__":
     path = "data/sim_graphs/g2.txt"

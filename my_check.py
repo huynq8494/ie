@@ -1,5 +1,6 @@
 import networkx as nx
 import pandas as pd
+import sys
 
 def check_lt_normalization(G):
     results = {}
@@ -12,10 +13,12 @@ def check_lt_normalization(G):
 
 
 if __name__ == "__main__":
-    # graph_file = "data/new/Celebrity_train_LT.txt"
-    # graph_file = "data/new/WannaCry_train_LT.txt"
-    graph_file = "data/new/Extended_train_LT.txt"
-    df = pd.read_csv(graph_file, sep="\t", skiprows=1, names=["source", "target", "weight"])
+    if len(sys.argv) != 2:
+        print("Usage: python my_check.py <file_path>")
+        sys.exit(1)
+    graph_file = sys.argv[1]
+    # df = pd.read_csv(graph_file, sep="\t", skiprows=1, names=["source", "target", "weight"])
+    df = pd.read_csv(graph_file, sep=" ", skiprows=1, names=["source", "target", "weight"])
     G = nx.DiGraph()
     for _, row in df.iterrows():
         G.add_edge(int(row["source"]), int(row["target"]), weight=row["weight"])

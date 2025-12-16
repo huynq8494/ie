@@ -65,9 +65,14 @@ def test_facebook():
     feat_d = 50
     dropout = 0.4
     hidden = 64
-    checkpoint = torch.load('models/model_best_lt.pth.tar', weights_only=False)
-    # checkpoint = torch.load('models/model_best_ris_lt.pth.tar', weights_only=False)
-    # checkpoint = torch.load('models/model_g.pth.tar', weights_only=False)
+    # checkpoint = torch.load('models/model_best_lt.pth.tar', weights_only=False)
+    # checkpoint = torch.load('models/model_best13.pth.tar', weights_only=False)
+    # checkpoint = torch.load('models/model_best2.pth.tar', weights_only=False)
+    # checkpoint = torch.load('models/model_best3.pth.tar', weights_only=False)
+    # checkpoint = torch.load('models/model_best4.pth.tar', weights_only=False)
+    # checkpoint = torch.load('models/model_best5.pth.tar', weights_only=False)
+    # checkpoint = torch.load('models/model_best_ris_lt_14.pth.tar', weights_only=False)
+    checkpoint = torch.load('models/model_g.pth.tar', weights_only=False)
     # checkpoint = torch.load('models/model_q.pth.tar', weights_only=False)
     state_keys = list(checkpoint['state_dict'].keys())
     model = GNN_skip_small(feat_d, hidden, int(hidden/2), int(hidden/4), dropout).to(device)
@@ -75,29 +80,43 @@ def test_facebook():
     model.eval()
 
     # path = "facebook_combined_weighted.txt"
+    # path = "data/new/Celebrity_test_BT.txt"
     # path = "data/new/Celebrity_test_LT.txt"
-    path = "data/new/Celebrity_train_LT.txt"
-    # G = pd.read_csv(path,header=None, sep=" ", names=["source", "target", "weight"])
-    G = pd.read_csv(path,header=None, sep="\t", skiprows=1, names=["source", "target", "weight"])
+    # path = "data/new/Celebrity_train_LT.txt"
+    path = "data/verify/Extended_train_LT.txt"
+    # path = "data/verify/GR.txt"
+    # path = "data/sim_graphs/g2.txt"
+    G = pd.read_csv(path,header=None, sep=" ", names=["source", "target", "weight"])
+    # G = pd.read_csv(path,header=None, sep="\t", skiprows=1, names=["source", "target", "weight"])
     nodes = set(G['source'].unique()).union(set(G['target'].unique()))
-    # make the sparse transpose adjacency matrix
-    adj = sp.coo_matrix((G['weight'], (G['target'], G['source'])), shape=(len(nodes), len(nodes)))
+    # create a deterministic, contiguous mapping of original node IDs -> 0..n-1
+    nodes_list = sorted(nodes)
+    node_to_idx = {nid: i for i, nid in enumerate(nodes_list)}
+    n = len(nodes_list)
+
+    # map source/target to contiguous indices for constructing the sparse matrix
+    src_idx = G['source'].map(node_to_idx).astype(int)
+    tgt_idx = G['target'].map(node_to_idx).astype(int)
+
+    # make the sparse transpose adjacency matrix using mapped indices
+    adj = sp.coo_matrix((G['weight'].values, (tgt_idx.values, src_idx.values)), shape=(n, n))
     adj = sparse_mx_to_torch_sparse_tensor(adj).to(device)
 
-    # G = pd.read_csv(path,header=None, sep=" ", names=["source", "target", "weight"])
-    edges = [(int(row["source"]), int(row["target"]), float(row["weight"])) for _, row in G.iterrows()]
-    # nodes = set(G['source'].unique()).union(set(G['target'].unique()))
-    n = len(nodes)
-    # R_ic = generate_rr_sets(n, edges, num_sets=50000, model="IC", seed=42)
-    R_lt = generate_rr_sets(n, edges, num_sets=50000, model="LT", seed=42)
+    # build edge list with remapped node indices for RR-set generation
+    edges = [(int(s), int(t), float(w)) for s, t, w in zip(src_idx.values, tgt_idx.values, G['weight'].values)]
+    R_ic = generate_rr_sets(n, edges, num_sets=50000, model="IC", seed=42)
+    # R_lt = generate_rr_sets(n, edges, num_sets=50000, model="LT", seed=42)
 
-    for i in range(10):
-        nb_seeds= random.randint(1,20)
-        seeds = random.sample(nodes,nb_seeds)
-        pred = gnn_eval(model,adj,seeds,feat_d,device)
-        # mc_pred = estimate_lt_df(G, seeds, mc=1000, max_steps=100)
-        mc_pred = estimate_influence(n, set(seeds), R_lt)
-        # mc_pred = estimate_ic_df(G, seeds, mc=1000, max_steps=100)
+    for i in range(20):
+        nb_seeds= random.randint(1,10)
+        # sample original node IDs, then map to contiguous indices
+        seeds_orig = random.sample(nodes_list, nb_seeds)
+        seeds = [node_to_idx[s] for s in seeds_orig]
+        pred = gnn_eval(model, adj, seeds, feat_d, device)
+        # mc_pred = estimate_lt_df(G, seeds_orig, mc=1000, max_steps=100)
+        # mc_pred = estimate_influence(n, set(seeds), R_lt)
+        mc_pred = estimate_influence(n, set(seeds), R_ic)
+        # mc_pred = estimate_ic_df(G, seeds_orig, mc=1000, max_steps=100)
         print(f"{i}. Facebook prediction (nb_seeds pred mc_pred diff): {nb_seeds} {pred} {mc_pred} {abs(pred - mc_pred)}")
 def main():
     # data_viz()
